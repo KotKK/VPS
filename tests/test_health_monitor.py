@@ -290,3 +290,62 @@ def test_monitor_queues_outages_when_all_vps_are_down_and_sends_after_recovery(
         "🟢 VPS «Stockholm» (203.0.113.2) снова работает.",
     ]
     assert outbox.pending() == []
+
+
+def test_failure_streak_migrates_existing_states_without_losing_recovery(tmp_path):
+    import sqlite3
+    database = tmp_path / "health.sqlite3"
+    with sqlite3.connect(database) as connection:
+        connection.execute("CREATE TABLE exit_health(exit_id TEXT PRIMARY KEY,status TEXT,recovery_streak INTEGER DEFAULT 0)")
+        connection.execute("INSERT INTO exit_health VALUES ('existing','up',0)")
+    states = HealthStateRepository(database)
+    assert states.observe('existing', False, recovery_checks=3, failure_checks=2)[1].value == 'up'
+    states = HealthStateRepository(database)
+    assert states.observe('existing', False, recovery_checks=3, failure_checks=2)[1].value == 'down'
+    for _ in range(2):
+        assert states.observe('existing', True, recovery_checks=3, failure_checks=2)[1].value == 'down'
+    assert states.observe('existing', True, recovery_checks=3, failure_checks=2)[1].value == 'up'
+    with sqlite3.connect(database) as connection:
+        assert connection.execute("SELECT recovery_streak,failure_streak FROM exit_health WHERE exit_id='existing'").fetchone() == (0,0)
+
+
+def test_unverified_new_exit_is_down_after_first_failed_https_cycle(tmp_path):
+    states = HealthStateRepository(tmp_path / "health.sqlite3")
+    previous, current = states.observe('new', False, recovery_checks=3, failure_checks=2)
+    assert previous is None
+    assert current.value == 'down'
+
+
+def test_stale_tunnel_still_fails_immediately(tmp_path):
+    exits = ExitRepository(tmp_path / "exits.sqlite3")
+    record = ready_exit(exits, 'Helsinki', '203.0.113.3')
+    states = HealthStateRepository(tmp_path / "health.sqlite3")
+    from gateway.app.health import ExitStatus as HealthStatus
+    states.set(record.id, HealthStatus.UP)
+    sender = RecordingSender()
+    outbox = NotificationOutbox(tmp_path / "notifications.sqlite3")
+    monitor = ExitHealthMonitor(exits, states, MutableProbe({record.id: ExitProbe(False, 'handshake устарел')}),
+                               NotificationService(outbox, sender))
+    monitor.run()
+    assert states.get(record.id) is HealthStatus.DOWN
+    assert len(outbox.pending()) == 1
+
+
+def test_all_confirmed_https_failures_recover_first_good_exit_without_delay(tmp_path):
+    exits = ExitRepository(tmp_path / "exits.sqlite3")
+    first = ready_exit(exits, 'first', '203.0.113.2')
+    second = ready_exit(exits, 'second', '203.0.113.3')
+    states = HealthStateRepository(tmp_path / "health.sqlite3")
+    probe = MutableProbe({first.id: ExitProbe(True, 'ok'),second.id: ExitProbe(True, 'ok')})
+    monitor = ExitHealthMonitor(exits, states, probe, NotificationService(
+        NotificationOutbox(tmp_path / "notifications.sqlite3"), RecordingSender()))
+    monitor.run()
+    probe.results = {first.id: ExitProbe(False, 'нет доступа в интернет'),second.id: ExitProbe(False, 'нет доступа в интернет')}
+    monitor.run()
+    monitor.run()
+    assert states.get(first.id).value == 'down'
+    assert states.get(second.id).value == 'down'
+    probe.results[first.id] = ExitProbe(True, 'ok')
+    monitor.run()
+    assert states.get(first.id).value == 'up'
+    assert states.get(second.id).value == 'down'

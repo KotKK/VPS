@@ -194,6 +194,74 @@ def test_health_monitor_reassigns_clients_before_sending_down_notification(tmp_p
     assert len(controller.active_state().clients) == 9
 
 
+def test_single_https_failure_keeps_assignments_and_resets_on_success(tmp_path):
+    nodes, _clients, applier, controller = setup_pool(tmp_path)
+    initial = controller.sync()
+    states = HealthStateRepository(tmp_path / "health.sqlite3")
+    for node in nodes:
+        states.set(node.id, HealthStatus.UP)
+
+    class Probe:
+        failing = True
+        def probe(self, record):
+            return ExitProbe(False, "нет доступа в интернет") if self.failing and record.id == nodes[0].id else ExitProbe(True, "ok")
+
+    class Notifications:
+        calls = []
+        def notify(self, text, interfaces):
+            self.calls.append(text)
+        def flush(self, interfaces):
+            pass
+
+    probe, notifications = Probe(), Notifications()
+    monitor = ExitHealthMonitor(ExitRepository(tmp_path / "exits.sqlite3"), states, probe,
+                                notifications, sync_routing=controller.sync)
+    monitor.run()
+    assert controller.active_state() == initial
+    assert len(applier.calls) == 1
+    assert notifications.calls == []
+    probe.failing = False
+    monitor.run()
+    probe.failing = True
+    monitor.run()
+    assert controller.active_state() == initial
+    assert len(applier.calls) == 1
+    assert notifications.calls == []
+
+
+def test_repeated_https_failure_survives_restart_and_reassigns_before_alert(tmp_path):
+    nodes, _clients, _applier, controller = setup_pool(tmp_path)
+    initial = controller.sync()
+    database = tmp_path / "health.sqlite3"
+    states = HealthStateRepository(database)
+    for node in nodes:
+        states.set(node.id, HealthStatus.UP)
+
+    class Probe:
+        def probe(self, record):
+            return ExitProbe(False, "нет доступа в интернет") if record.id == nodes[0].id else ExitProbe(True, "ok")
+
+    class Notifications:
+        calls = []
+        def notify(self, text, interfaces):
+            assert nodes[0].id not in {c.exit_id for c in controller.active_state().clients}
+            assert nodes[0].interface not in interfaces
+            self.calls.append(text)
+        def flush(self, interfaces):
+            pass
+
+    notifications = Notifications()
+    for cycle in range(2):
+        ExitHealthMonitor(ExitRepository(tmp_path / "exits.sqlite3"), HealthStateRepository(database),
+                          Probe(), notifications, sync_routing=controller.sync).run()
+        if cycle == 0:
+            assert controller.active_state() == initial
+            assert notifications.calls == []
+    assert len(notifications.calls) == 1
+    assert nodes[0].id not in {c.exit_id for c in controller.active_state().clients}
+    assert len(controller.active_state().clients) == 9
+
+
 def test_panel_displays_the_persisted_client_exit(tmp_path):
     from fastapi.testclient import TestClient
     from types import SimpleNamespace

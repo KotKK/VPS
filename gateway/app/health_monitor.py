@@ -38,7 +38,8 @@ class HealthStateRepository:
                 CREATE TABLE IF NOT EXISTS exit_health (
                     exit_id TEXT PRIMARY KEY,
                     status TEXT NOT NULL,
-                    recovery_streak INTEGER NOT NULL DEFAULT 0
+                    recovery_streak INTEGER NOT NULL DEFAULT 0,
+                    failure_streak INTEGER NOT NULL DEFAULT 0
                 )
                 """
             )
@@ -46,6 +47,10 @@ class HealthStateRepository:
             if "recovery_streak" not in columns:
                 connection.execute(
                     "ALTER TABLE exit_health ADD COLUMN recovery_streak INTEGER NOT NULL DEFAULT 0"
+                )
+            if "failure_streak" not in columns:
+                connection.execute(
+                    "ALTER TABLE exit_health ADD COLUMN failure_streak INTEGER NOT NULL DEFAULT 0"
                 )
 
     def get(self, exit_id: str) -> ExitStatus | None:
@@ -61,24 +66,28 @@ class HealthStateRepository:
                 """
                 INSERT INTO exit_health (exit_id, status) VALUES (?, ?)
                 ON CONFLICT(exit_id) DO UPDATE SET
-                    status = excluded.status, recovery_streak = 0
+                    status = excluded.status, recovery_streak = 0, failure_streak = 0
                 """,
                 (exit_id, status.value),
             )
 
     def observe(
-        self, exit_id: str, healthy: bool, recovery_checks: int,
+        self, exit_id: str, healthy: bool, recovery_checks: int, failure_checks: int = 1,
     ) -> tuple[ExitStatus | None, ExitStatus]:
-        """Record one check, preserving a recovery streak across timer runs."""
+        """Persist failure/recovery streaks across separate timer processes."""
         with sqlite3.connect(self.database, timeout=30) as connection:
             connection.execute("BEGIN IMMEDIATE")
             row = connection.execute(
-                "SELECT status, recovery_streak FROM exit_health WHERE exit_id = ?",
+                "SELECT status, recovery_streak, failure_streak FROM exit_health WHERE exit_id = ?",
                 (exit_id,),
             ).fetchone()
             previous = ExitStatus(row[0]) if row else None
             current = ExitStatus.UP if healthy else ExitStatus.DOWN
             streak = 0
+            failures = 0 if healthy else (row[2] if row else 0) + 1
+            if (not healthy and previous is ExitStatus.UP
+                    and failures < max(1, failure_checks)):
+                current = ExitStatus.UP
             if healthy and previous is ExitStatus.DOWN:
                 streak = row[1] + 1
                 if streak < recovery_checks:
@@ -87,11 +96,12 @@ class HealthStateRepository:
                     streak = 0
             connection.execute(
                 """
-                INSERT INTO exit_health (exit_id, status, recovery_streak) VALUES (?, ?, ?)
+                INSERT INTO exit_health (exit_id, status, recovery_streak, failure_streak) VALUES (?, ?, ?, ?)
                 ON CONFLICT(exit_id) DO UPDATE SET
-                    status = excluded.status, recovery_streak = excluded.recovery_streak
+                    status = excluded.status, recovery_streak = excluded.recovery_streak,
+                    failure_streak = excluded.failure_streak
                 """,
-                (exit_id, current.value, streak),
+                (exit_id, current.value, streak, failures),
             )
             return previous, current
 
@@ -183,6 +193,7 @@ class ExitHealthMonitor:
         notifications: NotificationService,
         sync_routing: Callable[[], object] | None = None,
         recovery_checks: int = 3,
+        failure_checks: int = 2,
     ) -> None:
         self.exits = exits
         self.states = states
@@ -190,6 +201,7 @@ class ExitHealthMonitor:
         self.notifications = notifications
         self.sync_routing = sync_routing
         self.recovery_checks = max(1, recovery_checks)
+        self.failure_checks = max(1, failure_checks)
 
     def run(self) -> None:
         records = self.exits.list()
@@ -210,9 +222,15 @@ class ExitHealthMonitor:
             previous, current = self.states.observe(
                 record.id, probe.healthy,
                 1 if record.id == first_recovery else self.recovery_checks,
+                # Missing/stale tunnels fail immediately. A fresh tunnel with
+                # one failed HTTPS cycle needs confirmation before moving clients.
+                self.failure_checks if probe.reason == "нет доступа в интернет" else 1,
             )
-            if current is ExitStatus.UP:
+            if current is ExitStatus.UP and probe.healthy:
                 healthy_interfaces.append(record.interface)
+            if not probe.healthy and current is ExitStatus.UP:
+                LOGGER.warning("Exit %s (%s): isolated HTTPS failure; keeping assignments pending confirmation",
+                               record.address, record.interface)
             alert = None
             if previous is None and current is ExitStatus.DOWN:
                 alert = "down"
