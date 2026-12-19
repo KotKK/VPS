@@ -277,3 +277,68 @@ def test_panel_displays_the_persisted_client_exit(tmp_path):
     assert response.status_code == 200
     for node in nodes:
         assert node.address in response.text
+
+
+def test_pinned_clients_failover_return_and_release(tmp_path):
+    nodes, clients, applier, controller = setup_pool(tmp_path)
+    controller.sync()
+    key = nodes[2].id
+    for i in range(9):
+        controller.sync(change=(f"client {i}", key))
+    assert {c.exit_id for c in controller.sync().clients} == {key}
+    health = HealthStateRepository(tmp_path / "health.sqlite3")
+    health.set(key, HealthStatus.DOWN)
+    assert key not in {c.exit_id for c in controller.sync().clients}
+    with pytest.raises(ValueError):
+        controller.sync(change=("client 0", key))
+    health.set(key, HealthStatus.UP)
+    controller = ClientRoutingController(tmp_path, applier)
+    assert {c.exit_id for c in controller.sync().clients} == {key}
+    applier.fail = True
+    with pytest.raises(RuntimeError):
+        controller.sync(change=("client 0", nodes[0].id))
+    assert controller.choices()[2]["client 0"] == key
+    applier.fail = False
+    controller.sync(change=("client 0", "auto"))
+    clients.delete("client 1")
+    controller.sync()
+    assert len(controller.choices()[2]) == 7
+
+
+@pytest.mark.parametrize("channel", ["max", "telegram"])
+def test_bot_switches_through_panel(tmp_path, monkeypatch, channel):
+    import importlib
+    from types import SimpleNamespace
+    from fastapi.testclient import TestClient
+    from gateway.app.main import StateStore, create_app
+    nodes, clients, applier, controller = setup_pool(tmp_path)
+    controller.sync()
+    panel = TestClient(create_app(StateStore(registry=clients, routing=controller),
+                       exit_jobs=SimpleNamespace(repository=ExitRepository(tmp_path / "exits.sqlite3"))))
+    assert "Сменить VPS" in panel.get("/clients").text
+    assert panel.post("/clients/client%200/exit", data={"exit_id": "invalid"}).status_code == 409
+    monkeypatch.setenv("AWG_GATEWAY_STATE_DIR", str(tmp_path))
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "test")
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "123")
+    module = importlib.import_module(f"gateway.app.{channel}_bot")
+    if channel == "max":
+        bot = module.MaxBot(None, tmp_path, "42", "100")
+        process = bot.command
+    else:
+        bot = module
+        monkeypatch.setattr(bot, "state_dir", tmp_path)
+        monkeypatch.setattr(bot, "registry", clients)
+        monkeypatch.setattr(bot, "menus", {})
+        process = bot.process
+    messages = []
+    monkeypatch.setattr(bot, "send", lambda text, rows: messages.append((text, rows)))
+    monkeypatch.setattr(module, "panel_post", lambda url, data: panel.post(url, data=data).raise_for_status())
+    for text in ("Клиенты", "client 0", "Сменить VPS", "Назад", "Сменить VPS"):
+        process(text)
+    assert not controller.choices()[2]
+    process(messages[-1][1][1][0])
+    assert controller.active_state().clients[0].exit_id == nodes[1].id
+    assert "Выбор сохранён" in messages[-1][0]
+    process("Сменить VPS")
+    process("Автовыбор")
+    assert not controller.choices()[2]

@@ -101,7 +101,7 @@ def test_client_actions_send_configuration_and_qr(monkeypatch, tmp_path):
     assert messages[0] == ("Выберите клиента.", [["iphone"], ["Отмена"]])
     assert messages[1] == (
         "Клиент: iphone",
-        [["Файл конфигурации", "QR-код"], ["Назад", "Отмена"]],
+        [["Файл конфигурации", "QR-код"], ["Сменить VPS"], ["Назад", "Отмена"]],
     )
     assert uploads[0] == (
         "sendDocument",

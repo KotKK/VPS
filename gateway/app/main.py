@@ -180,15 +180,29 @@ def create_app(
     @app.get("/clients", response_class=HTMLResponse)
     def clients(request: Request) -> HTMLResponse:
         rows = [{"name": name} for name in store.registry.names()] if store.registry else [dict(c) for c in store.clients]
+        options = {}
         if store.routing:
-            active = store.routing.active_state()
-            assigned = {c.name: c.exit_id for c in active.clients}
-            jobs = jobs_holder["jobs"]
-            exits_by_id = {r.id: r for r in jobs.repository.list()} if jobs else {}
+            options, current, prefs, labels = store.routing.choices()
             for row in rows:
-                node = exits_by_id.get(assigned.get(row["name"]))
-                row["exit_label"] = f"{node.name} · {node.address}" if node else "Нет доступного VPS / ожидает назначения"
-        return templates.TemplateResponse(request, "clients.html", {"clients": rows})
+                name = row["name"]
+                row["exit_label"] = current.get(name) or "Нет доступного VPS"
+                row["preferred"] = prefs.get(name, "auto")
+                if name in prefs and prefs[name] not in options:
+                    row["offline"] = labels[prefs[name]]
+        return templates.TemplateResponse(request, "clients.html", {"clients": rows, "options": options})
+
+    @app.post("/clients/{client_name}/exit")
+    def select_exit(client_name: str, exit_id: str = Form(...)) -> Response:
+        if not store.routing:
+            raise HTTPException(503, "Маршрутизация не настроена")
+        try:
+            store.routing.sync(change=(client_name, exit_id))
+        except ValueError:
+            return HTMLResponse('Клиент или VPS недоступен. <a href="/clients">Обновить список</a>', 409)
+        except Exception:
+            logging.getLogger(__name__).exception("Client route change failed")
+            return HTMLResponse('Не удалось применить маршрут. <a href="/clients">К клиентам</a>', 503)
+        return RedirectResponse("/clients", status_code=303)
 
     def sync_client_routing():
         if store.routing:

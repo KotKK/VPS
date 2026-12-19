@@ -10,12 +10,19 @@ from gateway.app.exit_store import ExitRepository, ExitStatus
 from gateway.app.renderer import ClientRoute, ExitRoute, GatewayState
 
 
-def assign_clients(clients, exits, previous):
+def assign_clients(clients, exits, previous, preferences=None):
     """Balance client counts while retaining as many assignments as possible."""
     available = {route.name for route in exits}
     counts = {route.name: 0 for route in exits}
     retained = {}
+    fixed = set()
     for name, address in clients:
+        preferred = (preferences or {}).get(name)
+        if preferred in available:
+            retained[name] = ClientRoute(name, address, preferred)
+            counts[preferred] += 1
+            fixed.add(name)
+            continue
         old = previous.get(name)
         if old and old.address == address and old.exit_id in available:
             retained[name] = old
@@ -29,13 +36,16 @@ def assign_clients(clients, exits, previous):
     # A recovered exit may have no clients while the survivor holds everyone.
     # Move only the excess clients, and leave an already balanced pool untouched.
     while counts:
-        busiest = max(counts, key=counts.get)
+        movable = {c.exit_id for c in retained.values() if c.name not in fixed}
+        if not movable:
+            break
+        busiest = max((key for key in counts if key in movable), key=counts.get)
         least_used = min(counts, key=counts.get)
         if counts[busiest] - counts[least_used] <= 1:
             break
         client = next(
             client for client in reversed(tuple(retained.values()))
-            if client.exit_id == busiest
+            if client.exit_id == busiest and client.name not in fixed
         )
         retained[client.name] = ClientRoute(client.name, client.address, least_used)
         counts[busiest] -= 1
@@ -51,6 +61,7 @@ class ClientRoutingController:
         with self._connect() as conn:
             conn.execute("PRAGMA journal_mode=WAL")
             conn.execute("CREATE TABLE IF NOT EXISTS routing (id INTEGER PRIMARY KEY CHECK(id=1), state TEXT NOT NULL)")
+            conn.execute("CREATE TABLE IF NOT EXISTS preferences (name TEXT PRIMARY KEY, peer TEXT NOT NULL, exit_id TEXT NOT NULL)")
 
     def _connect(self):
         return sqlite3.connect(self.state_dir / "routing.sqlite3", timeout=60)
@@ -85,12 +96,42 @@ class ClientRoutingController:
         if not path.exists():
             return []
         with sqlite3.connect(path, timeout=30) as conn:
-            return conn.execute("SELECT name,address FROM clients WHERE profile <> '' AND address IS NOT NULL AND address <> '' ORDER BY name").fetchall()
+            return conn.execute("SELECT name,address,public_key FROM clients WHERE profile <> '' AND address IS NOT NULL AND address <> '' ORDER BY name").fetchall()
 
-    def _sync_locked(self, conn, desired, force):
+    def choices(self):
+        with self._connect() as conn:
+            conn.execute("BEGIN")
+            active = self._read_state(conn)
+            prefs = dict(conn.execute("SELECT name,exit_id FROM preferences"))
+        online = {r.name for r in active.exits}
+        nodes = ExitRepository(self.state_dir / "exits.sqlite3").list()
+        labels = {n.id: f"{n.name} · {n.address}" for n in nodes}
+        options = {n.id: labels[n.id] for n in nodes if n.status is ExitStatus.READY and n.id in online}
+        current = {c.name: labels.get(c.exit_id) for c in active.clients}
+        return options, current, {name: key for name, key in prefs.items() if key in labels}, labels
+
+    def _sync_locked(self, conn, desired, force, change=None):
         previous = self._read_state(conn)
         exits = self._healthy(desired)
-        clients = assign_clients(self._clients(), exits, {c.name: c for c in previous.clients})
+        rows = self._clients()
+        peers = {name: peer or address for name, address, peer in rows}
+        if change:
+            name, key = change
+            if name not in peers:
+                raise ValueError("Клиент больше не доступен.")
+            if key != "auto" and key not in {r.name for r in exits}:
+                raise ValueError("VPS недоступен. Выберите другой сервер.")
+            conn.execute("DELETE FROM preferences WHERE name=?", (name,))
+            if key != "auto":
+                conn.execute("INSERT INTO preferences VALUES (?,?,?)", (name, peers[name], key))
+        preferences = {}
+        for name, peer, key in conn.execute("SELECT * FROM preferences").fetchall():
+            if peers.get(name) != peer:
+                conn.execute("DELETE FROM preferences WHERE name=?", (name,))
+            else:
+                preferences[name] = key
+        clients = assign_clients([(n, a) for n, a, _ in rows], exits,
+                                 {c.name: c for c in previous.clients}, preferences)
         target = GatewayState(exits, clients, True)
         if target != previous or force:
             result = self.applier.apply(previous, target)
@@ -99,17 +140,22 @@ class ClientRoutingController:
             conn.execute("INSERT INTO routing VALUES (1, ?) ON CONFLICT(id) DO UPDATE SET state=excluded.state", (json.dumps(asdict(target)),))
         return target
 
-    def sync(self, force=False):
+    def sync(self, force=False, *, change=None):
         with self._connect() as conn:
             # SQLite provides one cross-process lock for both generated files,
             # route mutations and assignment commits, including client changes.
             conn.execute("BEGIN IMMEDIATE")
+            nodes = ExitRepository(self.state_dir / "exits.sqlite3").list()
+            known = {node.id for node in nodes}
+            for (key,) in conn.execute("SELECT DISTINCT exit_id FROM preferences").fetchall():
+                if key not in known:
+                    conn.execute("DELETE FROM preferences WHERE exit_id=?", (key,))
             routes = tuple(
                 ExitRoute(r.id, r.interface, r.address, r.route_table, r.mark)
-                for r in ExitRepository(self.state_dir / "exits.sqlite3").list()
+                for r in nodes
                 if r.status is ExitStatus.READY
             )
-            return self._sync_locked(conn, GatewayState(routes), force)
+            return self._sync_locked(conn, GatewayState(routes), force, change)
 
     def apply(self, previous, desired):
         """Lifecycle adapter: report acceptance of desired nodes, even if unhealthy."""

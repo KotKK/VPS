@@ -15,10 +15,9 @@ from gateway.app.health_monitor import HealthStateRepository
 from gateway.app.max_api import MaxAPI
 from gateway.app.profiles import qr_png
 from gateway.app.store import ClientRegistry
-from gateway.app.telegram_menu import TelegramMenu, format_exit_statuses
+from gateway.app.telegram_menu import CLIENT_ROWS, TelegramMenu, format_exit_statuses, route_menu
 
 MAIN_ROWS = [["Клиенты", "Статус"], ["➕ Добавить клиента", "➖ Удалить клиента"], ["Панель"]]
-CLIENT_ROWS = [["Файл конфигурации", "QR-код"], ["Назад", "Отмена"]]
 COMMANDS = [
     {"name": "menu", "description": "Главное меню"},
     {"name": "clients", "description": "Клиенты, файлы и QR-коды"},
@@ -72,6 +71,7 @@ def panel_post(path: str, values: dict[str, str]) -> None:
 class MaxBot:
     def __init__(self, api: MaxAPI, state_dir: Path, user_id: str, chat_id: str):
         self.api, self.user_id, self.chat_id = api, user_id, chat_id
+        self.state_dir = state_dir
         self.registry = ClientRegistry(state_dir / "clients.sqlite3")
         self.exits = ExitRepository(state_dir / "exits.sqlite3")
         self.health = HealthStateRepository(state_dir / "health.sqlite3")
@@ -172,8 +172,8 @@ class MaxBot:
         elif result.kind == "delete":
             panel_post(f"/clients/{quote(result.client_name or '', safe='')}/delete", {})
             self.send(f"Клиент «{result.client_name}» удалён, ключ отозван.")
-        elif result.kind == "client_actions":
-            self.send(f"Клиент: {result.client_name}", CLIENT_ROWS)
+        elif result.kind in {"client_actions", "choose_exit", "set_exit"}:
+            route_menu(self.menu, result, self.state_dir, panel_post, self.send)
         elif result.kind in {"download_config", "show_qr"}:
             name = result.client_name or ""
             profile = self.registry.get(name)

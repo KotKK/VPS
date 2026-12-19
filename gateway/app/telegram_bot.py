@@ -11,7 +11,7 @@ from urllib.request import Request, urlopen
 from gateway.app.exit_store import ExitRepository
 from gateway.app.profiles import qr_png
 from gateway.app.store import ClientRegistry
-from gateway.app.telegram_menu import TelegramMenu, format_exit_statuses
+from gateway.app.telegram_menu import CLIENT_ROWS, TelegramMenu, format_exit_statuses, route_menu
 from gateway.app.telegram_transport import multipart_form
 
 TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
@@ -103,7 +103,8 @@ def process(text: str) -> None:
             send(f"Удалить клиента {result.client_name}?", [["Подтвердить", "Отмена"]])
         elif result.kind == "create":
             panel_post("/clients/new", {"action": "create", "name": result.client_name or ""})
-            send(f"Клиент {result.client_name} создан. Файл и QR доступны в панели.", main_keyboard())
+            menu.state, menu.selected = "client_actions", result.client_name
+            send(f"Клиент {result.client_name} создан.", CLIENT_ROWS)
         elif result.kind == "delete":
             panel_post(f"/clients/{result.client_name}/delete", {})
             send(f"Клиент {result.client_name} удалён, его ключ отозван.", main_keyboard())
@@ -112,11 +113,8 @@ def process(text: str) -> None:
                 send("Выберите клиента.", [[name] for name in result.choices] + [["Отмена"]])
             else:
                 send("Клиентов пока нет.", main_keyboard())
-        elif result.kind == "client_actions":
-            send(
-                f"Клиент: {result.client_name}",
-                [["Файл конфигурации", "QR-код"], ["Назад", "Отмена"]],
-            )
+        elif result.kind in {"client_actions", "choose_exit", "set_exit"}:
+            route_menu(menu, result, state_dir, panel_post, send)
         elif result.kind in {"download_config", "show_qr"}:
             name = result.client_name or ""
             profile = registry.get(name)
